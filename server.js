@@ -46,9 +46,12 @@ app.get('/', (_req, res) => {
 /* ────────────────────────────────────────────────────────────
    BREVO — envío de email transaccional
    ──────────────────────────────────────────────────────────── */
+let ultimoErrorBrevo = '';
+
 async function sendBrevoEmail({ toEmail, toName, subject, htmlContent }) {
   if (!process.env.BREVO_API_KEY) {
     console.warn('[brevo] BREVO_API_KEY no configurada — email no enviado');
+    ultimoErrorBrevo = 'BREVO_API_KEY no está configurada en Railway';
     return false;
   }
   try {
@@ -68,9 +71,11 @@ async function sendBrevoEmail({ toEmail, toName, subject, htmlContent }) {
       }
     );
     console.log(`[brevo] Email enviado a ${toEmail} — "${subject}"`);
+    ultimoErrorBrevo = '';
     return true;
   } catch (err) {
     console.error('[brevo] Error al enviar email:', err?.response?.data || err.message);
+    ultimoErrorBrevo = JSON.stringify(err?.response?.data || err.message).slice(0, 300);
     return false;
   }
 }
@@ -518,6 +523,336 @@ async function registrarInscripcionGala(meta, paymentId) {
 }
 
 /* ────────────────────────────────────────────────────────────
+   POST /test-correo-gala — SOLO PRUEBAS
+   Envía el correo de confirmación de la gala sin pago ni base de datos.
+   Solo acepta el correo de TEST_EMAIL_ALLOW (por defecto angelencinafg@gmail.com) y un envío cada 15 s.
+   Se puede borrar este bloque cuando termine la prueba.
+   ──────────────────────────────────────────────────────────── */
+const TEST_CORREO_PERMITIDO = (process.env.TEST_EMAIL_ALLOW || 'angelencinafg@gmail.com').toLowerCase();
+let ultimaPruebaCorreo = 0;
+
+app.post('/test-correo-gala', async (req, res) => {
+  const { nombre, disciplinas_ids, tipo_pago, email } = req.body || {};
+  const correo = String(email || '').trim().toLowerCase();
+
+  if (correo !== TEST_CORREO_PERMITIDO) {
+    return res.status(403).json({ error: 'correo_no_permitido' });
+  }
+  if (Date.now() - ultimaPruebaCorreo < 15000) {
+    return res.status(429).json({ error: 'espera_unos_segundos' });
+  }
+  ultimaPruebaCorreo = Date.now();
+
+  const tipoPago = tipo_pago === 'completo' ? 'completo' : 'parcial';
+  const monto = GALA_PRECIOS[tipoPago];
+  const nombres = (Array.isArray(disciplinas_ids) ? disciplinas_ids : [])
+    .map(id => GALA_DISCIPLINAS.find(d => d.id === id))
+    .filter(Boolean)
+    .map(d => d.nombre);
+
+  const enviado = await sendBrevoEmail({
+    toEmail: correo,
+    toName:  String(nombre || 'Prueba').slice(0, 70),
+    subject: '[PRUEBA] Tu inscripción a THE CIRCUS DANCE está confirmada',
+    htmlContent: emailGala({
+      nombre:      String(nombre || 'Prueba').slice(0, 70),
+      disciplinas: nombres.length ? nombres : ['Disciplina de prueba'],
+      tipoPago,
+      pagado:      monto,
+      saldo:       tipoPago === 'parcial' ? GALA_PRECIOS.completo - monto : 0,
+    }),
+  });
+
+  return enviado
+    ? res.json({ ok: true })
+    : res.status(502).json({ error: 'brevo_fallo', detalle: ultimoErrorBrevo });
+});
+
+/* ────────────────────────────────────────────────────────────
+   MATRÍCULAS 2027
+   - Configuración (editable desde el panel admin): config/matricula2027
+   - El precio y la etapa los decide SIEMPRE este servidor, nunca el navegador.
+   - Solo una etapa vende a la vez: la más avanzada entre las abiertas.
+   - Cada alumno+correo tiene un único registro en enrollments (m2027_<hash>):
+     no se duplican matrículas ni se vuelve a cobrar a quien ya pagó.
+   ──────────────────────────────────────────────────────────── */
+const M27_ANIO = 2027;
+const M27_ORDEN = ['preventa1', 'preventa2', 'general'];
+const M27_DEFAULT = {
+  preventa1: { nombre: 'Preventa 1',        precio: 10000 },
+  preventa2: { nombre: 'Preventa 2',        precio: 12000 },
+  general:   { nombre: 'Matrícula general', precio: 15000 },
+};
+const M27_MINUTOS_LINK = 60; // el link de pago caduca a la hora: evita pagar luego un precio antiguo
+
+function m27Ms(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (v instanceof Date) return v.getTime();
+  if (typeof v.toMillis === 'function') return v.toMillis();
+  if (typeof v._seconds === 'number') return v._seconds * 1000;
+  if (typeof v.seconds === 'number') return v.seconds * 1000;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : t;
+}
+
+function m27Etapas(cfg) {
+  const etapas = (cfg && cfg.etapas) || {};
+  return M27_ORDEN.map((id) => {
+    const e = etapas[id] || {};
+    const precio = Math.round(Number(e.precio != null ? e.precio : M27_DEFAULT[id].precio));
+    return {
+      id,
+      nombre: typeof e.nombre === 'string' && e.nombre.trim() ? e.nombre.trim() : M27_DEFAULT[id].nombre,
+      precio: Number.isFinite(precio) ? precio : M27_DEFAULT[id].precio,
+      inicio: m27Ms(e.inicio),
+      termino: m27Ms(e.termino),
+      habilitada: e.habilitada === true,
+    };
+  });
+}
+
+function m27Vigente(etapas, ahora) {
+  let vigente = null;
+  for (const e of etapas) {
+    if (e.habilitada && e.precio > 0
+      && (e.inicio == null || ahora >= e.inicio)
+      && (e.termino == null || ahora < e.termino)) vigente = e;
+  }
+  return vigente;
+}
+
+const m27Texto = (v, max) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, max);
+const m27Clave = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+function m27DocId(email, alumno) {
+  const hash = crypto.createHash('sha256').update(`${email}|${m27Clave(alumno)}`).digest('hex').slice(0, 24);
+  return `m2027_${hash}`;
+}
+
+// Los datos del formulario esperan aquí (colección privada: el panel y la web no la leen).
+// Solo cuando Mercado Pago aprueba el pago se crea la matrícula en enrollments.
+const M27_INTENTOS = 'matricula2027_intentos';
+
+function m27Clases(v) {
+  if (!Array.isArray(v)) return [];
+  const vistas = new Set();
+  const out = [];
+  for (const c of v) {
+    const t = m27Texto(c, 60);
+    if (t && !vistas.has(t.toLowerCase())) { vistas.add(t.toLowerCase()); out.push(t); }
+  }
+  return out;
+}
+
+async function crearPreferenciaMatricula2027(req, res) {
+  const body = req.body || {};
+  const alumno = m27Texto(body.alumno, 80);
+  const email = m27Texto(body.email, 120).toLowerCase();
+  const telefono = m27Texto(body.telefono, 30);
+  const edad = Number(body.edad);
+  const clases = m27Clases(body.clases);
+
+  if (alumno.length < 3) return res.status(400).json({ error: 'datos_invalidos', campo: 'alumno' });
+  if (!Number.isInteger(edad) || edad < 2 || edad > 99) return res.status(400).json({ error: 'datos_invalidos', campo: 'edad' });
+  if (clases.length < 1 || clases.length > 15) return res.status(400).json({ error: 'datos_invalidos', campo: 'clases' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ error: 'datos_invalidos', campo: 'email' });
+  if (telefono.replace(/\D/g, '').length < 8) return res.status(400).json({ error: 'datos_invalidos', campo: 'telefono' });
+
+  const fdb = M27_DB();
+  const cfgSnap = await fdb.collection('config').doc('matricula2027').get();
+  const etapas = m27Etapas(cfgSnap.exists ? cfgSnap.data() : null);
+  const ahora = Date.now();
+  const vigente = m27Vigente(etapas, ahora);
+
+  if (!vigente) return res.status(409).json({ error: 'sin_etapa_vigente' });
+  // El navegador indica qué etapa vio; si ya cambió, no se cobra un precio distinto sin avisar.
+  if (body.etapaId && body.etapaId !== vigente.id) {
+    return res.status(409).json({
+      error: 'etapa_cambio',
+      vigente: { id: vigente.id, nombre: vigente.nombre, precio: vigente.precio },
+    });
+  }
+
+  const docId = m27DocId(email, alumno);
+  const yaExiste = await fdb.collection('enrollments').doc(docId).get();
+  if (yaExiste.exists && yaExiste.data().status === 'paid') {
+    return res.status(409).json({ error: 'ya_matriculado' });
+  }
+
+  const intento = crypto.randomBytes(8).toString('hex');
+  const etiqueta = `Matrícula ${M27_ANIO} · ${vigente.nombre}`;
+  await fdb.collection(M27_INTENTOS).doc(intento).set({
+    alumno, edad, clases, email, telefono,
+    docId,
+    etapaId:     vigente.id,
+    etapaNombre: vigente.nombre,
+    precio:      vigente.precio,
+    estado:      'esperando_pago',
+    createdAt:   admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  const frontendUrl = process.env.FRONTEND_URL || 'https://www.dancestudiomelipilla.com';
+  const notifUrl = (process.env.RAILWAY_URL || process.env.BACKEND_URL || 'https://mydsm-backend-web-production.up.railway.app') + '/webhook-mp';
+  const iso = (ms) => new Date(ms).toISOString().replace('Z', '+00:00');
+
+  const preference = {
+    items: [{
+      id:          `DSM-M2027-${vigente.id.toUpperCase()}`,
+      title:       etiqueta,
+      description: `Matrícula ${M27_ANIO} Dance Studio Melipilla — ${alumno}`,
+      category_id: 'services',
+      quantity:    1,
+      unit_price:  vigente.precio,
+      currency_id: 'CLP',
+    }],
+    payer: { email, name: alumno },
+    external_reference: JSON.stringify({
+      tipo: 'matricula2027', docId, coleccion: 'enrollments', e: vigente.id, p: vigente.precio, i: intento,
+    }),
+    back_urls: {
+      success: `${frontendUrl}/pago-exitoso`,
+      failure: `${frontendUrl}/pago-fallido`,
+      pending: `${frontendUrl}/pago-pendiente`,
+    },
+    auto_return:          'approved',
+    notification_url:     notifUrl,
+    statement_descriptor: 'DANCE STUDIO',
+    expires:              true,
+    expiration_date_from: iso(ahora - 60 * 1000),
+    expiration_date_to:   iso(ahora + M27_MINUTOS_LINK * 60 * 1000),
+  };
+
+  const { id: preferenceId, init_point, sandbox_init_point } = await m27CrearPreferenciaMP(preference);
+  await fdb.collection(M27_INTENTOS).doc(intento).update({ preferenceId });
+
+  console.log(`[matricula2027] intento ${intento} · ${vigente.id} $${vigente.precio} → ${preferenceId}`);
+  return res.json({
+    init_point, sandbox_init_point, preferenceId,
+    etapa: { id: vigente.id, nombre: vigente.nombre, precio: vigente.precio },
+  });
+}
+
+const M27_STATUS = {
+  approved:     'paid',
+  authorized:   'pending',
+  pending:      'pending',
+  in_process:   'pending',
+  in_mediation: 'pending',
+  rejected:     'rejected',
+  cancelled:    'rejected',
+  refunded:     'refunded',
+  charged_back: 'refunded',
+};
+
+/**
+ * Resultado de un pago de Matrículas 2027 (lo llama el webhook, nunca el navegador).
+ * - Solo un pago APROBADO crea la matrícula en enrollments (lo que ve el panel).
+ * - Pendientes y rechazados no dejan registro para el admin.
+ * - Avisos repetidos no duplican la matrícula ni el correo.
+ * - Si el mismo alumno paga dos veces, el segundo pago queda anotado en pagosDuplicados.
+ * - Una devolución o contracargo marca la matrícula como devuelta.
+ */
+async function procesarPagoMatricula2027(meta, pago) {
+  const intentoId = String(meta.i || '');
+  if (!/^[a-f0-9]{16}$/.test(intentoId)) {
+    console.warn('[matricula2027] referencia sin intento válido');
+    return;
+  }
+  const fdb = M27_DB();
+  const intentoRef = fdb.collection(M27_INTENTOS).doc(intentoId);
+  const intentoSnap = await intentoRef.get();
+  if (!intentoSnap.exists) {
+    console.warn(`[matricula2027] intento ${intentoId} no existe`);
+    return;
+  }
+  const it = intentoSnap.data();
+  if (!/^m2027_[a-f0-9]{24}$/.test(String(it.docId || ''))) return;
+
+  const ref = fdb.collection('enrollments').doc(it.docId);
+  const paymentId = String(pago.id);
+  const mpStatus = pago.status;
+  const nuevoEstado = M27_STATUS[mpStatus] || mpStatus;
+  const monto = Number(pago.transaction_amount);
+  let correo = null;
+  let resultado = 'sin cambios';
+
+  await fdb.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+
+    if (!snap.exists) {
+      if (mpStatus !== 'approved') { resultado = `no se guarda (${mpStatus})`; return; }
+      const pagado = Number.isFinite(monto) ? monto : it.precio;
+      tx.set(ref, {
+        tipo:           'matricula2027',
+        anio:           M27_ANIO,
+        name:           it.alumno,
+        edad:           it.edad,
+        clases:         it.clases,
+        email:          it.email,
+        phone:          it.telefono,
+        matricula:      `Matrícula ${M27_ANIO} · ${it.etapaNombre}`,
+        matriculaPrice: pagado,
+        etapaId:        it.etapaId,
+        etapaNombre:    it.etapaNombre,
+        planId:         null,
+        planName:       null,
+        planPrice:      null,
+        total:          pagado,
+        montoPagado:    pagado,
+        // El monto cobrado debe ser exactamente el precio de la etapa al crear el pago.
+        montoRevisar:   pagado !== it.precio,
+        status:         'paid',
+        paymentId,
+        mpStatus,
+        intentoId,
+        preferenceId:   it.preferenceId || null,
+        createdAt:      admin.firestore.FieldValue.serverTimestamp(),
+        paidAt:         admin.firestore.FieldValue.serverTimestamp(),
+      });
+      correo = { toEmail: it.email, toName: it.alumno, total: pagado };
+      resultado = 'matrícula creada (pagada)';
+      return;
+    }
+
+    const d = snap.data();
+    if (d.paymentId !== paymentId) {
+      if (mpStatus === 'approved') {
+        const dup = Array.isArray(d.pagosDuplicados) ? d.pagosDuplicados : [];
+        if (!dup.includes(paymentId)) tx.update(ref, { pagosDuplicados: [...dup, paymentId] });
+        resultado = 'pago duplicado anotado';
+      }
+      return;
+    }
+    // Mismo pago: solo cambia si Mercado Pago lo devolvió o contracargó.
+    if (nuevoEstado === 'refunded' && d.status !== 'refunded') {
+      tx.update(ref, { status: 'refunded', mpStatus, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+      resultado = 'devuelta';
+    }
+  });
+
+  await intentoRef.update({ estado: mpStatus, paymentId });
+  console.log(`[matricula2027] ${it.docId} → ${resultado} (pago ${paymentId} ${mpStatus})`);
+
+  if (correo && correo.toEmail) {
+    await sendBrevoEmail({
+      toEmail: correo.toEmail,
+      toName:  correo.toName,
+      subject: `¡Tu matrícula ${M27_ANIO} en Dance Studio Melipilla está confirmada! 🎉`,
+      htmlContent: emailMatricula({ nombre: correo.toName || 'alumno/a', planName: null, total: correo.total }),
+    });
+  }
+}
+
+const M27_DB = () => db;
+async function m27CrearPreferenciaMP(preference) {
+  const r = await axios.post('https://api.mercadopago.com/checkout/preferences', preference, {
+    headers: { Authorization: `Bearer ${process.env.MP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+  });
+  return r.data;
+}
+
+/* ────────────────────────────────────────────────────────────
    POST /crear-preferencia
    ──────────────────────────────────────────────────────────── */
 app.post('/crear-preferencia', async (req, res) => {
@@ -525,6 +860,11 @@ app.post('/crear-preferencia', async (req, res) => {
     const { tipo, docId, nombre, email, descripcion, monto } = req.body;
 
     if (tipo === 'gala') return await crearPreferenciaGala(req, res);
+    if (tipo === 'matricula2027') return await crearPreferenciaMatricula2027(req, res);
+    // El flujo antiguo de matrícula (precio enviado por el navegador) fue reemplazado por Matrículas 2027.
+    if (['enrollment', 'matricula', 'plan'].includes(tipo)) {
+      return res.status(410).json({ error: 'matricula_reemplazada' });
+    }
 
     if (!tipo || !docId || !monto) {
       return res.status(400).json({ error: 'Faltan campos: tipo, docId, monto' });
@@ -611,6 +951,11 @@ app.post('/webhook-mp', async (req, res) => {
     // GALA: solo se guarda si el pago está aprobado; pendiente o rechazado no deja rastro.
     if (meta.g === 1) {
       if (mpStatus === 'approved') await registrarInscripcionGala(meta, paymentId);
+      return;
+    }
+
+    if (meta.tipo === 'matricula2027') {
+      await procesarPagoMatricula2027(meta, mpRes.data);
       return;
     }
 
