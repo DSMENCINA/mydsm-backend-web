@@ -857,8 +857,11 @@ async function m27CrearPreferenciaMP(preference) {
    La persona busca por el nombre de la alumna, la elige y paga los $7.500 que faltan.
    El monto lo decide el servidor. El correo se devuelve parcialmente oculto.
    ──────────────────────────────────────────────────────────── */
+// Cierre del pago de la segunda cuota: lunes 7 de diciembre de 2026 a las 23:59 de Chile (UTC-3).
+const GALA_CUOTA_CIERRE = Date.parse('2026-12-08T03:00:00Z');
 const consultasPorIp = new Map();
 function limitarConsultas(req, res, next) {
+  if (Date.now() >= GALA_CUOTA_CIERRE) return res.status(403).json({ error: 'plazo_cerrado' });
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const ahora = Date.now();
   const previas = (consultasPorIp.get(ip) || []).filter(t => ahora - t < 5 * 60 * 1000);
@@ -964,6 +967,10 @@ app.post('/gala/cuota/pagar', limitarConsultas, async (req, res) => {
       auto_return:          'approved',
       notification_url:     notifUrl,
       statement_descriptor: 'DANCE STUDIO',
+      // Mercado Pago tampoco acepta este pago después del cierre
+      expires:              true,
+      expiration_date_to:   '2026-12-07T23:59:59.000-03:00',
+      date_of_expiration:   '2026-12-07T23:59:59.000-03:00',
     };
     const mpRes = await axios.post(
       'https://api.mercadopago.com/checkout/preferences',
