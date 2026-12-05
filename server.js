@@ -853,6 +853,171 @@ async function m27CrearPreferenciaMP(preference) {
 }
 
 /* ────────────────────────────────────────────────────────────
+   GALA — SEGUNDA CUOTA
+   La persona busca por el nombre de la alumna, la elige y paga los $7.500 que faltan.
+   El monto lo decide el servidor. El correo se devuelve parcialmente oculto.
+   ──────────────────────────────────────────────────────────── */
+const consultasPorIp = new Map();
+function limitarConsultas(req, res, next) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  const ahora = Date.now();
+  const previas = (consultasPorIp.get(ip) || []).filter(t => ahora - t < 5 * 60 * 1000);
+  if (previas.length >= 60) return res.status(429).json({ error: 'demasiadas_consultas' });
+  previas.push(ahora);
+  consultasPorIp.set(ip, previas);
+  return next();
+}
+
+const normalizar = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+// Cada palabra buscada debe ser el comienzo de alguna palabra del nombre.
+const coincideNombre = (nombre, consulta) => {
+  const palabras = normalizar(nombre).split(' ');
+  return normalizar(consulta).split(' ').every(q => palabras.some(p => p.startsWith(q)));
+};
+
+const ocultarCorreo = (correo) => {
+  const [usuario, dominio] = String(correo || '').split('@');
+  if (!usuario || !dominio) return null;
+  return `${usuario.slice(0, Math.min(3, Math.max(1, usuario.length - 1)))}•••@${dominio}`;
+};
+
+const debeCuota = d => d.tipo_pago === 'parcial' && d.status === 'partial_payment' && !d.cuota2_paymentId;
+const saldoDe = d => Math.max(0, GALA_PRECIOS.completo - (Number(d.monto) || GALA_PRECIOS.parcial));
+
+app.post('/gala/cuota/buscar', limitarConsultas, async (req, res) => {
+  try {
+    const consulta = String(req.body?.nombre || '').trim();
+    if (normalizar(consulta).replace(/ /g, '').length < 3) {
+      return res.status(400).json({ error: 'escribe_al_menos_3_letras' });
+    }
+    const leer = async estado => (await db.collection('gala_inscripciones').where('status', '==', estado).get())
+      .docs.map(d => ({ id: d.id, ...d.data() }));
+
+    const deben = (await leer('partial_payment'))
+      .filter(d => debeCuota(d) && coincideNombre(d.nombre, consulta))
+      .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'))
+      .slice(0, 15)
+      .map(d => ({ id: d.id, nombre: d.nombre }));
+
+    // Solo si nadie con ese nombre debe, se informa que hay inscripciones al día.
+    let alDia = 0;
+    if (deben.length === 0) alDia = (await leer('paid')).filter(d => coincideNombre(d.nombre, consulta)).length;
+
+    return res.json({ deben, alDia });
+  } catch (err) {
+    console.error('[cuota/buscar]', err.message);
+    return res.status(500).json({ error: 'error_consultando' });
+  }
+});
+
+app.post('/gala/cuota/detalle', limitarConsultas, async (req, res) => {
+  try {
+    const id = String(req.body?.id || '');
+    if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return res.status(400).json({ error: 'id_invalido' });
+    const snap = await db.collection('gala_inscripciones').doc(id).get();
+    if (!snap.exists) return res.status(404).json({ error: 'no_encontrada' });
+    const d = snap.data();
+    const debe = debeCuota(d);
+    return res.json({
+      id,
+      nombre: d.nombre,
+      correo: ocultarCorreo(d.email),
+      disciplinas: d.disciplinas || [],
+      debe,
+      saldo: debe ? saldoDe(d) : 0,
+    });
+  } catch (err) {
+    console.error('[cuota/detalle]', err.message);
+    return res.status(500).json({ error: 'error_consultando' });
+  }
+});
+
+app.post('/gala/cuota/pagar', limitarConsultas, async (req, res) => {
+  try {
+    const id = String(req.body?.id || '');
+    if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return res.status(400).json({ error: 'id_invalido' });
+    const snap = await db.collection('gala_inscripciones').doc(id).get();
+    if (!snap.exists) return res.status(404).json({ error: 'no_encontrada' });
+    const d = snap.data();
+    if (!debeCuota(d)) return res.status(409).json({ error: 'sin_deuda' });
+
+    const frontendUrl = process.env.FRONTEND_URL || 'https://www.dancestudiomelipilla.com';
+    const notifUrl    = (process.env.RAILWAY_URL  || 'https://mydsm-backend-web-production.up.railway.app') + '/webhook-mp?cuenta=gala';
+    const preference = {
+      items: [{
+        id:          `DSM-GALA2-${id}`,
+        title:       `Gala The Circus Dance – 2da cuota – ${d.nombre}`,
+        description: 'Segunda cuota gala The Circus Dance',
+        category_id: 'services',
+        quantity:    1,
+        unit_price:  saldoDe(d),
+        currency_id: 'CLP',
+      }],
+      ...(d.email ? { payer: { email: d.email, name: d.nombre } } : {}),
+      external_reference: JSON.stringify({ g: 2, d: id }),
+      back_urls: {
+        success: `${frontendUrl}/pagar-cuota?pago=aprobado`,
+        failure: `${frontendUrl}/pagar-cuota?pago=fallido`,
+        pending: `${frontendUrl}/pagar-cuota?pago=pendiente`,
+      },
+      auto_return:          'approved',
+      notification_url:     notifUrl,
+      statement_descriptor: 'DANCE STUDIO',
+    };
+    const mpRes = await axios.post(
+      'https://api.mercadopago.com/checkout/preferences',
+      preference,
+      { headers: { Authorization: `Bearer ${tokenGala()}`, 'Content-Type': 'application/json' } }
+    );
+    return res.json({ init_point: mpRes.data.init_point });
+  } catch (err) {
+    console.error('[cuota/pagar]', err?.response?.data || err.message);
+    return res.status(500).json({ error: 'error_creando_pago' });
+  }
+});
+
+// Solo con pago aprobado. Idempotente; un segundo cobro distinto queda marcado para devolverlo.
+async function registrarSegundaCuota(meta, paymentId) {
+  const ref = db.collection('gala_inscripciones').doc(String(meta.d));
+  let datos = null;
+  const resultado = await db.runTransaction(async (tx) => {
+    const [snap] = await tx.getAll(ref);
+    if (!snap.exists) return 'inscripcion-no-encontrada';
+    const d = snap.data();
+    if (d.cuota2_paymentId) {
+      if (d.cuota2_paymentId === String(paymentId)) return 'ya-registrada';
+      tx.update(ref, { cuota2_pago_duplicado: String(paymentId) });
+      return 'PAGO-DUPLICADO-REVISAR';
+    }
+    datos = d;
+    tx.update(ref, {
+      status:           'paid',
+      monto:            GALA_PRECIOS.completo,
+      cuota2_paymentId: String(paymentId),
+      cuota2_paidAt:    admin.firestore.FieldValue.serverTimestamp(),
+    });
+    return 'cuota2-registrada';
+  });
+  console.log(`[gala] ${meta.d} segunda cuota → ${resultado}`);
+
+  if (resultado === 'cuota2-registrada' && datos?.email) {
+    await sendBrevoEmail({
+      toEmail: datos.email,
+      toName:  datos.nombre,
+      subject: 'Segunda cuota recibida · THE CIRCUS DANCE',
+      htmlContent: emailGala({
+        nombre:      datos.nombre,
+        disciplinas: datos.disciplinas || [],
+        tipoPago:    'completo',
+        pagado:      GALA_PRECIOS.completo,
+        saldo:       0,
+      }),
+    });
+  }
+}
+
+/* ────────────────────────────────────────────────────────────
    POST /crear-preferencia
    ──────────────────────────────────────────────────────────── */
 app.post('/crear-preferencia', async (req, res) => {
@@ -949,6 +1114,11 @@ app.post('/webhook-mp', async (req, res) => {
     try { meta = JSON.parse(external_reference || '{}'); } catch (_) {}
 
     // GALA: solo se guarda si el pago está aprobado; pendiente o rechazado no deja rastro.
+    if (meta.g === 2) {
+      if (mpStatus === 'approved') await registrarSegundaCuota(meta, paymentId);
+      return;
+    }
+
     if (meta.g === 1) {
       if (mpStatus === 'approved') await registrarInscripcionGala(meta, paymentId);
       return;
