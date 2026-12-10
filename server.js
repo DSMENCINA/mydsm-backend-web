@@ -1025,6 +1025,172 @@ async function registrarSegundaCuota(meta, paymentId) {
 }
 
 /* ────────────────────────────────────────────────────────────
+   DANCER MOM — The Circus Dance (mamás que bailan en la gala)
+   - 4 clases a $5.000, ensayos los martes de 19:00 a 20:00. El monto lo decide este servidor.
+   - Solo un pago APROBADO crea la inscripción (dancermom_inscripciones).
+   - Sin devoluciones: la persona debe aceptar el término antes de pagar.
+   - Interruptor de inscripciones: config/dancermom { abierta: false } las cierra.
+   - Se cobra con la cuenta de la gala (MP_ACCESS_TOKEN_GALA, o la principal si no existe).
+   ──────────────────────────────────────────────────────────── */
+const DM_PRECIO = 5000;
+const DM_HORARIO = 'Martes de 19:00 a 20:00 hrs';
+const DM_CLASES = 4;
+const DM_TERMINOS = 'No se realizan devoluciones de dinero. El pago cubre únicamente las 4 clases.';
+const DM_INTENTOS = 'dancermom_intentos';
+const DM_COLECCION = 'dancermom_inscripciones';
+
+const dmEscapar = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function emailDancerMom({ mama, alumna, monto }) {
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:32px 16px;background:#0a0414;font-family:'Segoe UI',Arial,sans-serif;">
+  <table align="center" width="100%" style="max-width:520px;background:#170529;border:1px solid rgba(241,205,112,0.35);border-radius:18px;" cellpadding="0" cellspacing="0">
+    <tr><td style="padding:32px 28px;text-align:center;">
+      <p style="margin:0 0 6px;font-size:12px;letter-spacing:3px;text-transform:uppercase;color:#f1cd70;">The Circus Dance</p>
+      <h1 style="margin:0 0 18px;font-size:30px;color:#ffffff;">Dancer Mom</h1>
+      <p style="margin:0 0 18px;font-size:16px;color:#eadbff;line-height:1.6;">Hola <strong>${dmEscapar(mama)}</strong>, tu pago fue aprobado y tu inscripción quedó registrada.</p>
+      <p style="margin:0 0 6px;font-size:14px;color:#eadbff;">Alumna: <strong>${dmEscapar(alumna)}</strong></p>
+      <p style="margin:0 0 6px;font-size:14px;color:#eadbff;">Incluye: <strong>${DM_CLASES} clases</strong></p>
+      <p style="margin:0 0 6px;font-size:14px;color:#eadbff;">Ensayos: <strong>${DM_HORARIO}</strong></p>
+      <p style="margin:0 0 22px;font-size:14px;color:#eadbff;">Pagado: <strong>$${Number(monto).toLocaleString('es-CL')} CLP</strong></p>
+      <p style="margin:0;font-size:12px;color:#a99bc4;line-height:1.5;">${DM_TERMINOS}</p>
+    </td></tr>
+  </table>
+</body></html>`;
+}
+
+async function crearPreferenciaDancerMom(req, res) {
+  const body = req.body || {};
+  const mama = m27Texto(body.mama, 80);
+  const alumna = m27Texto(body.alumna, 80);
+  const email = m27Texto(body.email, 120).toLowerCase();
+  const telefono = m27Texto(body.telefono, 30);
+
+  if (mama.length < 3) return res.status(400).json({ error: 'datos_invalidos', campo: 'mama' });
+  if (alumna.length < 3) return res.status(400).json({ error: 'datos_invalidos', campo: 'alumna' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ error: 'datos_invalidos', campo: 'email' });
+  if (telefono.replace(/\D/g, '').length < 8) return res.status(400).json({ error: 'datos_invalidos', campo: 'telefono' });
+  if (body.aceptaTerminos !== true) return res.status(400).json({ error: 'datos_invalidos', campo: 'aceptaTerminos' });
+
+  const cfg = await db.collection('config').doc('dancermom').get();
+  if (cfg.exists && cfg.data().abierta === false) return res.status(409).json({ error: 'cerrada' });
+
+  const docId = 'dm_' + crypto.createHash('sha256').update(`${email}|${m27Clave(mama)}|${m27Clave(alumna)}`).digest('hex').slice(0, 24);
+  const previa = await db.collection(DM_COLECCION).doc(docId).get();
+  if (previa.exists && previa.data().status === 'paid') return res.status(409).json({ error: 'ya_inscrita' });
+
+  const intento = crypto.randomBytes(8).toString('hex');
+  await db.collection(DM_INTENTOS).doc(intento).set({
+    mama, alumna, email, telefono, docId,
+    precio:         DM_PRECIO,
+    aceptaTerminos: true,
+    terminos:       DM_TERMINOS,
+    estado:         'esperando_pago',
+    createdAt:      admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  const frontendUrl = process.env.FRONTEND_URL || 'https://www.dancestudiomelipilla.com';
+  const notifUrl = (process.env.RAILWAY_URL || 'https://mydsm-backend-web-production.up.railway.app') + '/webhook-mp?cuenta=gala';
+  const preference = {
+    items: [{
+      id:          'DSM-DANCERMOM',
+      title:       `Dancer Mom · The Circus Dance · ${DM_CLASES} clases`,
+      description: `Dancer Mom ${DM_CLASES} clases — alumna ${alumna}`,
+      category_id: 'services',
+      quantity:    1,
+      unit_price:  DM_PRECIO,
+      currency_id: 'CLP',
+    }],
+    payer: { email, name: mama },
+    external_reference: JSON.stringify({ tipo: 'dancermom', i: intento, coleccion: DM_COLECCION, docId }),
+    back_urls: {
+      success: `${frontendUrl}/pago-exitoso?de=dancermom`,
+      failure: `${frontendUrl}/pago-fallido?de=dancermom`,
+      pending: `${frontendUrl}/pago-pendiente?de=dancermom`,
+    },
+    auto_return:          'approved',
+    notification_url:     notifUrl,
+    statement_descriptor: 'DANCE STUDIO',
+  };
+
+  const mpRes = await axios.post('https://api.mercadopago.com/checkout/preferences', preference, {
+    headers: { Authorization: `Bearer ${tokenGala()}`, 'Content-Type': 'application/json' },
+  });
+  await db.collection(DM_INTENTOS).doc(intento).update({ preferenceId: mpRes.data.id });
+  console.log(`[dancermom] intento ${intento} → ${mpRes.data.id}`);
+  return res.json({ init_point: mpRes.data.init_point });
+}
+
+/** Resultado del pago (lo llama el webhook). Avisos repetidos no duplican inscripción ni correo. */
+async function procesarPagoDancerMom(meta, pago) {
+  const intentoId = String(meta.i || '');
+  if (!/^[a-f0-9]{16}$/.test(intentoId)) return console.warn('[dancermom] referencia sin intento válido');
+  const intentoRef = db.collection(DM_INTENTOS).doc(intentoId);
+  const intentoSnap = await intentoRef.get();
+  if (!intentoSnap.exists) return console.warn(`[dancermom] intento ${intentoId} no existe`);
+  const it = intentoSnap.data();
+  if (!/^dm_[a-f0-9]{24}$/.test(String(it.docId || ''))) return;
+
+  const ref = db.collection(DM_COLECCION).doc(it.docId);
+  const paymentId = String(pago.id);
+  const mpStatus = pago.status;
+  const monto = Number(pago.transaction_amount);
+  let correo = null;
+  let resultado = 'sin cambios';
+
+  await db.runTransaction(async (tx) => {
+    const [snap] = await tx.getAll(ref);
+    if (!snap.exists) {
+      if (mpStatus !== 'approved') { resultado = `no se guarda (${mpStatus})`; return; }
+      const pagado = Number.isFinite(monto) ? monto : it.precio;
+      tx.set(ref, {
+        mama:           it.mama,
+        alumna:         it.alumna,
+        email:          it.email,
+        telefono:       it.telefono,
+        clases:         DM_CLASES,
+        monto:          pagado,
+        montoRevisar:   pagado !== it.precio,
+        aceptaTerminos: true,
+        terminos:       it.terminos,
+        status:         'paid',
+        paymentId,
+        mpStatus,
+        createdAt:      admin.firestore.FieldValue.serverTimestamp(),
+      });
+      correo = { toEmail: it.email, mama: it.mama, alumna: it.alumna, monto: pagado };
+      resultado = 'inscripción creada';
+      return;
+    }
+    const d = snap.data();
+    if (d.paymentId !== paymentId) {
+      if (mpStatus === 'approved') {
+        const dup = Array.isArray(d.pagosDuplicados) ? d.pagosDuplicados : [];
+        if (!dup.includes(paymentId)) tx.update(ref, { pagosDuplicados: [...dup, paymentId] });
+        resultado = 'pago duplicado anotado';
+      }
+      return;
+    }
+    if (M27_STATUS[mpStatus] === 'refunded' && d.status !== 'refunded') {
+      tx.update(ref, { status: 'refunded', mpStatus });
+      resultado = 'devuelta';
+    }
+  });
+
+  await intentoRef.update({ estado: mpStatus, paymentId });
+  console.log(`[dancermom] ${it.docId} → ${resultado} (pago ${paymentId} ${mpStatus})`);
+
+  if (correo) {
+    await sendBrevoEmail({
+      toEmail: correo.toEmail,
+      toName:  correo.mama,
+      subject: 'Dancer Mom · The Circus Dance: inscripción confirmada',
+      htmlContent: emailDancerMom(correo),
+    });
+  }
+}
+
+/* ────────────────────────────────────────────────────────────
    POST /crear-preferencia
    ──────────────────────────────────────────────────────────── */
 app.post('/crear-preferencia', async (req, res) => {
@@ -1033,6 +1199,7 @@ app.post('/crear-preferencia', async (req, res) => {
 
     if (tipo === 'gala') return await crearPreferenciaGala(req, res);
     if (tipo === 'matricula2027') return await crearPreferenciaMatricula2027(req, res);
+    if (tipo === 'dancermom') return await crearPreferenciaDancerMom(req, res);
     // El flujo antiguo de matrícula (precio enviado por el navegador) fue reemplazado por Matrículas 2027.
     if (['enrollment', 'matricula', 'plan'].includes(tipo)) {
       return res.status(410).json({ error: 'matricula_reemplazada' });
@@ -1128,6 +1295,11 @@ app.post('/webhook-mp', async (req, res) => {
 
     if (meta.g === 1) {
       if (mpStatus === 'approved') await registrarInscripcionGala(meta, paymentId);
+      return;
+    }
+
+    if (meta.tipo === 'dancermom') {
+      await procesarPagoDancerMom(meta, mpRes.data);
       return;
     }
 
