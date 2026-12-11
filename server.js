@@ -1191,6 +1191,127 @@ async function procesarPagoDancerMom(meta, pago) {
 }
 
 /* ────────────────────────────────────────────────────────────
+   AUDICIONES DE CREWS (enero 2027) — sin pago
+   - La web envía la postulación aquí; el servidor valida y la guarda en `audiciones_crew`.
+   - El panel (admin) la lee de Firestore; el público nunca puede leer ni escribir esa colección.
+   - Cada audición cierra 3 horas después de su inicio. Hora de Chile en enero: UTC-3.
+   ──────────────────────────────────────────────────────────── */
+const AUD_COLECCION = 'audiciones_crew';
+const AUD_CREWS = {
+  'crew-comercial-dance': { nombre: 'Crew Comercial Dance',  dirige: 'Simón Chávez',    edadMin: 13, edadMax: null, inicio: '2027-01-12T19:00:00-03:00', cuando: 'martes 12 de enero, 19:00 hrs' },
+  'mega-crew':            { nombre: 'Mega Crew Reggaeton',   dirige: 'Andru Fuentes',   edadMin: 13, edadMax: null, inicio: '2027-01-13T19:00:00-03:00', cuando: 'miércoles 13 de enero, 19:00 hrs' },
+  'crew-pre-juvenil':     { nombre: 'Crew Urbano Juvenil A', dirige: 'Fernanda Encina', edadMin: 13, edadMax: 17,   inicio: '2027-01-15T19:00:00-03:00', cuando: 'viernes 15 de enero, 19:00 hrs' },
+  'crew-juvenil-i':       { nombre: 'Crew Urbano Juvenil B', dirige: 'Noemí Díaz',      edadMin: 13, edadMax: null, inicio: '2027-01-16T15:30:00-03:00', cuando: 'sábado 16 de enero, 15:30 hrs' },
+  'crew-kpop':            { nombre: 'Crew K-Pop',            dirige: 'Paola Ochoa',     edadMin: 10, edadMax: 17,   inicio: '2027-01-16T13:30:00-03:00', cuando: 'sábado 16 de enero, 13:30 hrs' },
+};
+const AUD_LUGAR = 'Ortúzar 34, Melipilla';
+const AUD_EXPERIENCIA = ['principiante', '1-2', '3+'];
+
+const audPorIp = new Map();
+const audLimite = (req) => {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  const ahora = Date.now();
+  const previas = (audPorIp.get(ip) || []).filter((t) => ahora - t < 60 * 60 * 1000);
+  previas.push(ahora);
+  audPorIp.set(ip, previas);
+  return previas.length > 30;
+};
+
+function emailAudicion({ nombre, crews }) {
+  const lista = crews.map((c) => `<p style="margin:0 0 14px;font-size:15px;color:#ffffff;"><strong>${dmEscapar(c.nombre)}</strong> (${dmEscapar(c.dirige)})<br><span style="color:#d1d1d6;">${dmEscapar(c.cuando)} · ${dmEscapar(AUD_LUGAR)}</span></p>`).join('');
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:32px 16px;background:#0a0a0a;font-family:'Segoe UI',Arial,sans-serif;">
+  <table align="center" width="100%" style="max-width:520px;background:#171717;border:1px solid rgba(242,13,184,0.35);border-radius:18px;" cellpadding="0" cellspacing="0">
+    <tr><td style="padding:32px 28px;text-align:center;">
+      <p style="margin:0 0 6px;font-size:12px;letter-spacing:3px;text-transform:uppercase;color:#ff7ad9;">Dance Studio Melipilla</p>
+      <h1 style="margin:0 0 18px;font-size:28px;color:#ffffff;">Postulación recibida</h1>
+      <p style="margin:0 0 18px;font-size:16px;color:#d1d1d6;line-height:1.6;">Hola <strong>${dmEscapar(nombre)}</strong>, recibimos tu postulación ${crews.length > 1 ? 'a estas audiciones' : 'a esta audición'}:</p>
+      ${lista}
+      <p style="margin:6px 0 0;font-size:13px;color:#a1a1a6;line-height:1.5;">Llega unos minutos antes, con ropa cómoda y agua. Si no puedes asistir, avísanos por WhatsApp.</p>
+    </td></tr>
+  </table>
+</body></html>`;
+}
+
+app.post('/audiciones/inscribir', async (req, res) => {
+  try {
+    if (audLimite(req)) return res.status(429).json({ error: 'demasiados_intentos' });
+    const b = req.body || {};
+    if (m27Texto(b.web, 50)) return res.json({ ok: true }); // trampa para bots: el campo oculto debe ir vacío
+
+    // Se puede postular a una o más audiciones a la vez (crewIds); crewId suelto sigue funcionando.
+    const pedidas = Array.isArray(b.crewIds) ? b.crewIds : (b.crewId ? [b.crewId] : []);
+    const ids = [...new Set(pedidas.map(String))];
+    if (ids.length < 1 || ids.length > Object.keys(AUD_CREWS).length
+      || !ids.every((id) => Object.prototype.hasOwnProperty.call(AUD_CREWS, id))) {
+      return res.status(400).json({ error: 'datos_invalidos', campo: 'crewIds' });
+    }
+    const elegidas = ids.map((id) => ({ id, ...AUD_CREWS[id] }));
+    if (elegidas.some((c) => Date.now() >= Date.parse(c.inicio) + 3 * 60 * 60 * 1000)) return res.status(409).json({ error: 'cerrada' });
+
+    const nombre = m27Texto(b.nombre, 80);
+    const edad = Number(b.edad);
+    const email = m27Texto(b.email, 120).toLowerCase();
+    const telefono = m27Texto(b.telefono, 30);
+    const experiencia = String(b.experiencia || '');
+    const mensaje = m27Texto(b.mensaje, 500);
+    const apoderado = m27Texto(b.apoderado, 80);
+    const apoderadoTelefono = m27Texto(b.apoderadoTelefono, 30);
+    const invalido = (campo) => res.status(400).json({ error: 'datos_invalidos', campo });
+
+    if (nombre.length < 3) return invalido('nombre');
+    if (!Number.isInteger(edad) || edad < 5 || edad > 99) return invalido('edad');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return invalido('email');
+    if (telefono.replace(/\D/g, '').length < 8) return invalido('telefono');
+    if (typeof b.esAlumno !== 'boolean') return invalido('esAlumno');
+    if (!AUD_EXPERIENCIA.includes(experiencia)) return invalido('experiencia');
+    if (edad < 18) {
+      if (apoderado.length < 3) return invalido('apoderado');
+      if (apoderadoTelefono.replace(/\D/g, '').length < 8) return invalido('apoderadoTelefono');
+    }
+    if (b.acepta !== true) return invalido('acepta');
+
+    const nuevas = [];
+    for (const crew of elegidas) {
+      const docId = 'au_' + crypto.createHash('sha256').update(`${email}|${crew.id}|${m27Clave(nombre)}`).digest('hex').slice(0, 24);
+      const ref = db.collection(AUD_COLECCION).doc(docId);
+      if ((await ref.get()).exists) continue; // ya estaba postulada a esa crew: no se duplica
+      await ref.set({
+        crewId:            crew.id,
+        crew:              crew.nombre,
+        nombre, edad, email, telefono,
+        esAlumno:          b.esAlumno,
+        experiencia,
+        apoderado:         edad < 18 ? apoderado : null,
+        apoderadoTelefono: edad < 18 ? apoderadoTelefono : null,
+        mensaje:           mensaje || null,
+        edadFueraDeRango:  edad < crew.edadMin || (crew.edadMax != null && edad > crew.edadMax),
+        acepta:            true,
+        estado:            'nueva',
+        createdAt:         admin.firestore.FieldValue.serverTimestamp(),
+      });
+      nuevas.push(crew);
+      console.log(`[audiciones] ${docId} → ${crew.nombre}`);
+    }
+    if (!nuevas.length) return res.json({ ok: true, repetida: true });
+
+    try {
+      await sendBrevoEmail({
+        toEmail: email,
+        toName: nombre,
+        subject: nuevas.length > 1 ? 'Postulaciones recibidas · Audiciones de crews' : `Postulación recibida · Audición ${nuevas[0].nombre}`,
+        htmlContent: emailAudicion({ nombre, crews: nuevas }),
+      });
+    } catch (e) { console.warn('[audiciones] no se pudo enviar el correo:', e.message); }
+
+    return res.json({ ok: true, nuevas: nuevas.length });
+  } catch (err) {
+    console.error('[audiciones]', err?.response?.data || err.message);
+    return res.status(500).json({ error: 'error_guardando' });
+  }
+});
+
+/* ────────────────────────────────────────────────────────────
    POST /crear-preferencia
    ──────────────────────────────────────────────────────────── */
 app.post('/crear-preferencia', async (req, res) => {
